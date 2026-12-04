@@ -26,16 +26,23 @@ const CONFIG = {
   METADATA_TIMEOUT_MS: num('METADATA_TIMEOUT_MS', 30_000),
   STALL_TIMEOUT_MS: num('STALL_TIMEOUT_MS', 120_000),
   MAX_DURATION_MS: num('MAX_DURATION_MS', 4 * 60 * 60_000),
-  MAX_CONNS: num('MAX_CONNS', 200),
+  MAX_CONNS: num('MAX_CONNS', 1000),
+  PREFETCH_PIECES: num('PREFETCH_PIECES', 64),
   TRACKERS: (process.env.TRACKERS || [
     'udp://tracker.opentrackr.org:1337/announce',
     'udp://open.stealth.si:80/announce',
     'udp://tracker.torrent.eu.org:451/announce',
     'udp://tracker.dler.org:6969/announce',
     'udp://exodus.desync.com:6969/announce',
+    'udp://tracker.leechers-paradise.org:6969/announce',
+    'udp://tracker.coppersurfer.tk:6969/announce',
+    'udp://p4p.arenabg.com:1337/announce',
+    'udp://tracker.internetwarriors.net:1337/announce',
+    'http://bt4.t-ru.org/ann?magnet',
     'wss://tracker.openwebtorrent.com',
     'wss://tracker.btorrent.xyz',
-    'wss://tracker.webtorrent.dev'
+    'wss://tracker.webtorrent.dev',
+    'wss://tracker.files.fm:7073/announce'
   ].join(',')).split(',').map(s => s.trim()).filter(Boolean),
   SOURCE_JSON_URL: process.env.SOURCE_JSON_URL || 'https://wkeynhk.online/rutrackerlinux.json',
   JSON_BASE_URL: (process.env.JSON_BASE_URL || 'https://dl.shrijit.tech').replace(/\/+$/, ''),
@@ -393,6 +400,19 @@ async function handleDownload (req, res) {
       res.set('Content-Range', `bytes */${file.length}`)
       release()
       return res.status(range.unsatisfiable ? 416 : 400).end()
+    }
+
+    // Prioritize a window of pieces ahead of a web-seed Range so the next
+    // sequential request from libtorrent is already cached locally.
+    if (req.isWebSeed && torrent.pieceLength && torrent.pieces?.length) {
+      try {
+        const startPiece = Math.floor((range.start + file.offset) / torrent.pieceLength)
+        const endPiece = Math.min(
+          torrent.pieces.length - 1,
+          Math.floor((range.end + file.offset) / torrent.pieceLength) + CONFIG.PREFETCH_PIECES
+        )
+        if (endPiece >= startPiece) torrent.critical(startPiece, endPiece)
+      } catch { /* best effort */ }
     }
 
     const contentLength = range.end - range.start + 1
