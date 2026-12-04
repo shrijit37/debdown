@@ -31,7 +31,10 @@ const CONFIG = {
     'wss://tracker.openwebtorrent.com',
     'wss://tracker.btorrent.xyz',
     'wss://tracker.webtorrent.dev'
-  ].join(',')).split(',').map(s => s.trim()).filter(Boolean)
+  ].join(',')).split(',').map(s => s.trim()).filter(Boolean),
+  SOURCE_JSON_URL: process.env.SOURCE_JSON_URL || 'https://wkeynhk.online/rutrackerlinux.json',
+  JSON_BASE_URL: (process.env.JSON_BASE_URL || 'https://dl.shrijit.tech').replace(/\/+$/, ''),
+  JSON_CACHE_TTL_MS: num('JSON_CACHE_TTL_MS', 300_000)
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +141,43 @@ function safeFilename (name) {
 }
 
 // ---------------------------------------------------------------------------
+// /json source proxy: rewrite every magnet link in the upstream JSON into a
+// working dl.shrijit.tech forwarder URL (path form, URL-encoded magnet).
+// ---------------------------------------------------------------------------
+let jsonCache = { body: null, etag: null, fetchedAt: 0 }
+
+function forwarderUrl (magnet) {
+  return `${CONFIG.JSON_BASE_URL}/${encodeURIComponent(magnet)}`
+}
+
+function rewriteMagnets (value) {
+  if (typeof value === 'string') {
+    if (value.startsWith('magnet:?')) return forwarderUrl(value)
+    return value.replace(/magnet:\?[^\s"'<>]+/g, magnet => forwarderUrl(magnet))
+  }
+  if (Array.isArray(value)) return value.map(rewriteMagnets)
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [key, item] of Object.entries(value)) out[key] = rewriteMagnets(item)
+    return out
+  }
+  return value
+}
+
+async function fetchJsonSource () {
+  const response = await fetch(CONFIG.SOURCE_JSON_URL, {
+    headers: jsonCache.etag ? { 'If-None-Match': jsonCache.etag } : {},
+    signal: AbortSignal.timeout(20_000)
+  })
+  if (response.status === 304 && jsonCache.body) return null
+  if (!response.ok) throw new Error(`upstream returned HTTP ${response.status}`)
+  const source = await response.json()
+  const body = JSON.stringify(rewriteMagnets(source))
+  jsonCache = { body, etag: response.headers.get('etag'), fetchedAt: Date.now() }
+  return body
+}
+
+// ---------------------------------------------------------------------------
 // HTTP app
 // ---------------------------------------------------------------------------
 const app = express()
@@ -161,6 +201,7 @@ app.get('/', (req, res) => {
   res.type('text/plain').send(
     'debdown — zero-retention magnet streamer\n\n' +
     'GET /:urlEncodedMagnet   (or /?magnet=<encoded>)\n' +
+    'GET /json                 source catalog with every magnet rewritten to this server\n' +
     'Optional: ?file=<index> to pick a file from a multi-file torrent\n\n' +
     'Example:\n' +
     '  /magnet%3A%3Fxt%3Durn%3Abtih%3A<40-or-64-hex-infohash>\n'
@@ -322,6 +363,29 @@ async function handleDownload (req, res) {
     }
   }
 }
+
+app.get('/json', async (_req, res) => {
+  const fresh = Date.now() - jsonCache.fetchedAt < CONFIG.JSON_CACHE_TTL_MS && jsonCache.body
+  if (!fresh) {
+    try {
+      await fetchJsonSource()
+    } catch (err) {
+      if (!jsonCache.body) {
+        return res.status(502).json({ error: `Could not fetch source JSON: ${err?.message || err}` })
+      }
+      // Upstream is down but we have a cached copy — serve it as stale.
+      return res.set('X-Cache', 'STALE')
+        .type('application/json; charset=utf-8')
+        .send(jsonCache.body)
+    }
+  }
+  res.set({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'public, max-age=60',
+    'X-Cache': fresh ? 'HIT' : 'MISS'
+  })
+  res.send(jsonCache.body)
+})
 
 app.get('/:magneturl', handleDownload)
 
