@@ -1,0 +1,347 @@
+import express from 'express'
+import { rateLimit } from 'express-rate-limit'
+import WebTorrent from 'webtorrent'
+import MemoryChunkStore from 'memory-chunk-store'
+import { randomUUID } from 'node:crypto'
+
+// ---------------------------------------------------------------------------
+// Config (all overridable via Coolify environment variables)
+// ---------------------------------------------------------------------------
+const num = (name, fallback) => {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value > 0 ? value : fallback
+}
+
+const CONFIG = {
+  PORT: num('PORT', 3000),
+  MAX_CONCURRENCY: num('MAX_CONCURRENCY', 3),
+  PER_IP_LIMIT: num('PER_IP_LIMIT', 2),
+  RATE_LIMIT_PER_MIN: num('RATE_LIMIT_PER_MIN', 30),
+  MAX_SIZE_BYTES: num('MAX_SIZE_BYTES', 4 * 1024 * 1024 * 1024),
+  METADATA_TIMEOUT_MS: num('METADATA_TIMEOUT_MS', 30_000),
+  STALL_TIMEOUT_MS: num('STALL_TIMEOUT_MS', 60_000),
+  MAX_DURATION_MS: num('MAX_DURATION_MS', 30 * 60_000),
+  MAX_CONNS: num('MAX_CONNS', 200),
+  TRACKERS: (process.env.TRACKERS || [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://open.stealth.si:80/announce',
+    'udp://tracker.torrent.eu.org:451/announce',
+    'udp://tracker.dler.org:6969/announce',
+    'udp://exodus.desync.com:6969/announce',
+    'wss://tracker.openwebtorrent.com',
+    'wss://tracker.btorrent.xyz',
+    'wss://tracker.webtorrent.dev'
+  ].join(',')).split(',').map(s => s.trim()).filter(Boolean)
+}
+
+// ---------------------------------------------------------------------------
+// WebTorrent client (single shared client = warm DHT, fast magnet resolution)
+// ---------------------------------------------------------------------------
+const client = new WebTorrent({
+  maxConns: CONFIG.MAX_CONNS,
+  utp: true,
+  dht: true,
+  lsd: true,
+  utPex: true,
+  natUpnp: false,
+  natPmp: false
+})
+client.on('error', err => console.error('[webtorrent] client error:', err?.message || err))
+
+/** infoHash -> { torrent, refs, error } — refcounted so parallel requests for
+ *  the same torrent share one download; the torrent is destroyed at refs 0. */
+const torrents = new Map()
+
+let activeCount = 0
+const perIp = new Map()
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function parseMagnet (input) {
+  try {
+    let magnet = String(input).trim()
+    if (!magnet.startsWith('magnet:')) magnet = decodeURIComponent(magnet)
+    if (!magnet.startsWith('magnet:?')) return null
+    const params = new URLSearchParams(magnet.slice('magnet:?'.length))
+    const xt = params.get('xt') || ''
+    const match = /^urn:btih:([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/.exec(xt)
+    if (!match) return null
+    return { magnet, infoHash: match[1].toLowerCase() }
+  } catch {
+    return null
+  }
+}
+
+function withTrackers (magnet) {
+  const extra = CONFIG.TRACKERS.map(t => `tr=${encodeURIComponent(t)}`).join('&')
+  return extra ? `${magnet}&${extra}` : magnet
+}
+
+function parseRange (header, size) {
+  if (!header) return { start: 0, end: size - 1 }
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim())
+  if (!match || (!match[1] && !match[2])) return { invalid: true }
+  let start
+  let end
+  if (!match[1]) {
+    const suffix = Number(match[2])
+    if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true }
+    start = Math.max(0, size - suffix)
+    end = size - 1
+  } else {
+    start = Number(match[1])
+    end = match[2] === '' ? size - 1 : Number(match[2])
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= size || start > end) {
+      return { invalid: true, unsatisfiable: true }
+    }
+    end = Math.min(end, size - 1)
+  }
+  return { start, end }
+}
+
+function waitForMetadata (torrent, entry, timeoutMs) {
+  if (torrent.ready) return Promise.resolve()
+  if (entry.error) return Promise.reject(entry.error)
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => finish(new Error('Timed out resolving magnet metadata')), timeoutMs)
+    const onReady = () => finish()
+    const onError = err => finish(err || new Error('Torrent error'))
+    function finish (err) {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      torrent.off('ready', onReady)
+      torrent.off('error', onError)
+      err ? reject(err) : resolve()
+    }
+    torrent.once('ready', onReady)
+    torrent.once('error', onError)
+  })
+}
+
+function chooseFile (torrent, requestedIndex) {
+  const files = torrent.files.filter(f => f.length > 0)
+  if (!files.length) return null
+  if (requestedIndex !== undefined) {
+    const index = Number(requestedIndex)
+    if (Number.isInteger(index) && files[index]) return files[index]
+    return null
+  }
+  return files.reduce((a, b) => (b.length > a.length ? b : a))
+}
+
+function safeFilename (name) {
+  return String(name).replace(/[\r\n"\\]/g, '_').slice(0, 200)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP app
+// ---------------------------------------------------------------------------
+const app = express()
+app.set('trust proxy', 1)
+app.disable('x-powered-by')
+
+app.use(rateLimit({
+  windowMs: 60_000,
+  limit: CONFIG.RATE_LIMIT_PER_MIN,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many requests, slow down.' }
+}))
+
+app.get('/healthz', (_req, res) => {
+  res.json({ ok: true, active: activeCount, torrents: torrents.size })
+})
+
+app.get('/', (req, res) => {
+  if (req.query.magnet) return handleDownload(req, res)
+  res.type('text/plain').send(
+    'debdown — zero-retention magnet streamer\n\n' +
+    'GET /:urlEncodedMagnet   (or /?magnet=<encoded>)\n' +
+    'Optional: ?file=<index> to pick a file from a multi-file torrent\n\n' +
+    'Example:\n' +
+    '  /magnet%3A%3Fxt%3Durn%3Abtih%3A<40-or-64-hex-infohash>\n'
+  )
+})
+
+async function handleDownload (req, res) {
+  const raw = req.params.magneturl ?? req.query.magnet
+  const parsed = raw ? parseMagnet(raw) : null
+  if (!parsed) {
+    return res.status(400).json({ error: 'Invalid or missing magnet link (expected magnet:?xt=urn:btih:...)' })
+  }
+
+  const ip = req.ip || req.socket.remoteAddress || 'unknown'
+  if (activeCount >= CONFIG.MAX_CONCURRENCY || (perIp.get(ip) || 0) >= CONFIG.PER_IP_LIMIT) {
+    res.set('Retry-After', '10')
+    return res.status(429).json({ error: 'Server busy — too many concurrent downloads. Try again shortly.' })
+  }
+
+  activeCount++
+  perIp.set(ip, (perIp.get(ip) || 0) + 1)
+
+  const { infoHash, magnet } = parsed
+  let entry = null
+  let torrent = null
+  let stream = null
+  let released = false
+  let stallTimer = null
+  let durationTimer = null
+  let onDownload = null
+  let lastProgress = Date.now()
+
+  const release = () => {
+    if (released) return
+    released = true
+    clearTimeout(stallTimer)
+    clearTimeout(durationTimer)
+    if (onDownload && torrent) torrent.off('download', onDownload)
+    if (stream && typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy()
+    if (entry) {
+      entry.refs--
+      if (entry.refs <= 0) {
+        torrents.delete(infoHash)
+        try { entry.torrent?.destroy() } catch { /* already gone */ }
+      }
+    }
+    activeCount--
+    const next = (perIp.get(ip) || 1) - 1
+    if (next <= 0) perIp.delete(ip)
+    else perIp.set(ip, next)
+  }
+
+  try {
+    entry = torrents.get(infoHash)
+    if (!entry) {
+      const fresh = client.add(withTrackers(magnet), {
+        store: MemoryChunkStore,
+        destroyStoreOnDestroy: true,
+        strategy: 'sequential',
+        maxWebConns: 8,
+        uploads: 4,
+        path: '/tmp'
+      })
+      entry = { torrent: fresh, refs: 0, error: null }
+      fresh.on('error', err => { entry.error = err })
+      torrents.set(infoHash, entry)
+    }
+    entry.refs++
+    torrent = entry.torrent
+
+    await waitForMetadata(torrent, entry, CONFIG.METADATA_TIMEOUT_MS)
+    if (entry.error) throw entry.error
+    if (released || res.destroyed || res.writableEnded) return
+
+    if (torrent.length > CONFIG.MAX_SIZE_BYTES) {
+      const err = new Error('Torrent exceeds the configured size limit')
+      err.status = 413
+      throw err
+    }
+
+    const file = chooseFile(torrent, req.query.file)
+    if (!file) {
+      const err = new Error('Torrent contains no downloadable files')
+      err.status = 400
+      throw err
+    }
+
+    const range = parseRange(req.headers.range, file.length)
+    if (range.invalid) {
+      res.set('Content-Range', `bytes */${file.length}`)
+      release()
+      return res.status(range.unsatisfiable ? 416 : 400).end()
+    }
+
+    const contentLength = range.end - range.start + 1
+    res.status(range.start === 0 && range.end === file.length - 1 ? 200 : 206)
+    res.set({
+      'Content-Type': file.type || 'application/octet-stream',
+      'Content-Length': String(contentLength),
+      'Accept-Ranges': 'bytes',
+      'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(safeFilename(file.name))}`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff'
+    })
+    if (res.statusCode === 206) {
+      res.set('Content-Range', `bytes ${range.start}-${range.end}/${file.length}`)
+    }
+
+    stream = file.createReadStream({ start: range.start, end: range.end })
+
+    const armTimers = () => {
+      clearTimeout(stallTimer)
+      stallTimer = setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return release()
+        const err = new Error('Download stalled (no peer progress)')
+        err.status = 504
+        if (!res.headersSent) {
+          release()
+          res.status(504).json({ error: err.message })
+        } else {
+          res.destroy(err)
+        }
+      }, CONFIG.STALL_TIMEOUT_MS)
+    }
+
+    onDownload = () => {
+      lastProgress = Date.now()
+      armTimers()
+    }
+    torrent.on('download', onDownload)
+    armTimers()
+
+    durationTimer = setTimeout(() => {
+      const err = new Error('Download exceeded maximum duration')
+      err.status = 504
+      if (res.headersSent) res.destroy(err)
+      else { release(); res.status(504).json({ error: err.message }) }
+    }, CONFIG.MAX_DURATION_MS)
+
+    res.once('close', () => {
+      stream?.destroy()
+      release()
+    })
+
+    stream.on('error', err => {
+      console.error(`[stream] ${infoHash.slice(0, 12)}:`, err?.message || err)
+      if (res.headersSent) res.destroy(err)
+      else { release(); res.status(502).json({ error: 'Stream failed: ' + (err?.message || err) }) }
+    })
+
+    stream.pipe(res)
+    console.log(`[start] ${infoHash.slice(0, 12)} ${safeFilename(file.name)} bytes=${contentLength} ip=${ip} lastProgress=${lastProgress}`)
+  } catch (err) {
+    if (!res.headersSent) {
+      release()
+      res.status(err.status || 500).json({ error: err?.message || 'Download failed' })
+    } else {
+      res.destroy(err)
+    }
+  }
+}
+
+app.get('/:magneturl', handleDownload)
+
+app.use((err, _req, res, _next) => {
+  console.error('[http]', err)
+  if (!res.headersSent) res.status(500).json({ error: 'Internal server error' })
+})
+
+const server = app.listen(CONFIG.PORT, '0.0.0.0', () => {
+  console.log(`debdown listening on 0.0.0.0:${CONFIG.PORT} (pid ${process.pid})`)
+})
+
+function shutdown () {
+  server.close(() => {
+    client.destroy(() => process.exit(0))
+    setTimeout(() => process.exit(0), 3000).unref()
+  })
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
+
+// Avoid unhandled rejections taking down the whole process.
+process.on('unhandledRejection', reason => console.error('[unhandledRejection]', reason))
