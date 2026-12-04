@@ -1,6 +1,7 @@
 import express from 'express'
 import { rateLimit } from 'express-rate-limit'
 import WebTorrent from 'webtorrent'
+import MemoryChunkStore from 'memory-chunk-store'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -42,7 +43,7 @@ const CONFIG = {
 // ---------------------------------------------------------------------------
 // WebTorrent client (single shared client = warm DHT, fast magnet resolution)
 // ---------------------------------------------------------------------------
-const client = new WebTorrent({
+const CLIENT_OPTS = {
   maxConns: CONFIG.MAX_CONNS,
   utp: true,
   dht: true,
@@ -50,7 +51,10 @@ const client = new WebTorrent({
   utPex: true,
   natUpnp: false,
   natPmp: false
-})
+}
+const client = new WebTorrent(CLIENT_OPTS)
+/** infoHash -> original catalog magnet (with its trackers), for fast metadata in /ws */
+const magnetByHash = new Map()
 client.on('error', err => console.error('[webtorrent] client error:', err?.message || err))
 
 /** infoHash -> { torrent, refs, error } — refcounted so parallel requests for
@@ -167,6 +171,7 @@ function forwarderUrl (magnet) {
 function webSeedMagnet (magnet) {
   const parsed = parseMagnet(magnet)
   if (!parsed) return magnet
+  magnetByHash.set(parsed.infoHash, magnet)
   const seed = `${CONFIG.JSON_BASE_URL}/ws/${parsed.infoHash}/`
   return `${magnet}&ws=${encodeURIComponent(seed)}`
 }
@@ -272,6 +277,7 @@ async function handleDownload (req, res) {
   let durationTimer = null
   let onDownload = null
   let lastProgress = Date.now()
+  let activeClient = client
 
   const release = () => {
     if (released) return
@@ -281,11 +287,17 @@ async function handleDownload (req, res) {
     if (onDownload && torrent) torrent.off('download', onDownload)
     if (stream && typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy()
     if (entry) {
-      entry.refs--
-      if (entry.refs <= 0) {
-        torrents.delete(infoHash)
-        try { entry.torrent?.destroy() } catch { /* already gone */ }
-        fs.rm(path.join(CONFIG.CACHE_ROOT, infoHash), { recursive: true, force: true }).catch(() => {})
+      if (entry.dedicated) {
+        // Per-request client: only the pieces needed for this Range are held
+        // in memory, so a 100 GB torrent still costs a few MB.
+        try { activeClient.destroy() } catch { /* already gone */ }
+      } else {
+        entry.refs--
+        if (entry.refs <= 0) {
+          torrents.delete(infoHash)
+          try { entry.torrent?.destroy() } catch { /* already gone */ }
+          fs.rm(path.join(CONFIG.CACHE_ROOT, infoHash), { recursive: true, force: true }).catch(() => {})
+        }
       }
     }
     activeCount--
@@ -295,29 +307,44 @@ async function handleDownload (req, res) {
   }
 
   try {
-    entry = torrents.get(infoHash)
-    if (!entry) {
-      const fresh = client.add(withTrackers(magnet), {
-        // Ephemeral container-local disk, deleted when the torrent is destroyed.
-        // Large torrents would exhaust RAM with the in-memory chunk store.
-        destroyStoreOnDestroy: true,
-        strategy: 'sequential',
-        maxWebConns: 8,
-        uploads: 4,
-        path: path.join(CONFIG.CACHE_ROOT, infoHash)
-      })
-      entry = { torrent: fresh, refs: 0, error: null }
-      fresh.on('error', err => { entry.error = err })
-      torrents.set(infoHash, entry)
+    const addOpts = {
+      destroyStoreOnDestroy: true,
+      strategy: 'sequential',
+      maxWebConns: 8,
+      uploads: 4
     }
-    entry.refs++
-    torrent = entry.torrent
+    if (req.isWebSeed) {
+      // Stream-through: one short-lived client per Range request. No shared
+      // refcount, no whole-file disk cache, bounded RAM per request.
+      activeClient = new WebTorrent(CLIENT_OPTS)
+      activeClient.on('error', err => console.error('[webtorrent] dedicated client:', err?.message || err))
+      addOpts.store = MemoryChunkStore
+      const fresh = activeClient.add(withTrackers(magnet), addOpts)
+      entry = { torrent: fresh, refs: 1, error: null, dedicated: true }
+      fresh.on('error', err => { entry.error = err })
+      torrent = fresh
+    } else {
+      // Direct browser/player streams share one torrent, cached on ephemeral
+      // local disk and deleted once the last consumer disconnects.
+      addOpts.path = path.join(CONFIG.CACHE_ROOT, infoHash)
+      entry = torrents.get(infoHash)
+      if (!entry) {
+        const fresh = client.add(withTrackers(magnet), addOpts)
+        entry = { torrent: fresh, refs: 0, error: null }
+        fresh.on('error', err => { entry.error = err })
+        torrents.set(infoHash, entry)
+      }
+      entry.refs++
+      torrent = entry.torrent
+    }
 
     await waitForMetadata(torrent, entry, CONFIG.METADATA_TIMEOUT_MS)
     if (entry.error) throw entry.error
     if (released || res.destroyed || res.writableEnded) return
 
-    if (torrent.length > CONFIG.MAX_SIZE_BYTES) {
+    // Web seeds only fetch the pieces inside the requested Range, so total
+    // torrent size is irrelevant there; only direct full streams are capped.
+    if (!req.isWebSeed && torrent.length > CONFIG.MAX_SIZE_BYTES) {
       const err = new Error('Torrent exceeds the configured size limit')
       err.status = 413
       throw err
@@ -418,7 +445,7 @@ app.get('/ws/:infohash/*rest', (req, res) => {
   let fileName = ''
   try { fileName = decodeURIComponent(tail.split('/').filter(Boolean).pop() || '') } catch { /* ignore */ }
   req.webSeedFileName = fileName
-  req.webSeedMagnet = `magnet:?xt=urn:btih:${infoHash}`
+  req.webSeedMagnet = magnetByHash.get(infoHash) || `magnet:?xt=urn:btih:${infoHash}`
   req.isWebSeed = true
   return handleDownload(req, res)
 })
@@ -470,4 +497,9 @@ process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 
 // Avoid unhandled rejections taking down the whole process.
-process.on('unhandledRejection', reason => console.error('[unhandledRejection]', reason))
+process.on('unhandledRejection', reason => {
+  // WebTorrent can call a late ut_metadata callback after a client is torn
+  // down; those are harmless and otherwise flood the log during web seeding.
+  if (String(reason?.message || reason).includes("_debugId")) return
+  console.error('[unhandledRejection]', reason)
+})
