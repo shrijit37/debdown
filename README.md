@@ -51,11 +51,12 @@ it re-fetches the new magnets.
 - Progressive streaming: the response starts as soon as torrent metadata is
   resolved; pieces are fetched from peers sequentially while bytes are piped to
   the client. `Range` requests are supported for seeking.
-- Zero retention: web-seed (Hydra) requests use a short-lived client per Range
-  request with an in-memory chunk store, so only the requested pieces are ever
-  fetched — a 100 GB torrent costs only a few MB. Direct browser streams share
-  one torrent in an ephemeral container-local cache (`/cache/<infohash>`) that
-  is deleted when the last consumer disconnects. Nothing uses a mounted volume.
+- Zero retention: all streams share one torrent per infohash with an ephemeral
+  container-local disk cache (`/cache/<infohash>`). Hydra's many small web-seed
+  Range requests accumulate pieces in that cache, so later ranges are served
+  locally at disk speed while the server keeps fetching missing pieces. The
+  cache is destroyed after an idle period and evicted if it exceeds
+  `MAX_CACHE_BYTES`. Nothing uses a mounted volume.
 - Shared, refcounted torrents: simultaneous requests for the same infohash
   share one download.
 - Limits: global concurrency, per-IP concurrency, per-IP request rate, maximum

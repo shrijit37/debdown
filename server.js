@@ -1,7 +1,6 @@
 import express from 'express'
 import { rateLimit } from 'express-rate-limit'
 import WebTorrent from 'webtorrent'
-import MemoryChunkStore from 'memory-chunk-store'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -21,6 +20,8 @@ const CONFIG = {
   RATE_LIMIT_PER_MIN: num('RATE_LIMIT_PER_MIN', 30),
   MAX_SIZE_BYTES: num('MAX_SIZE_BYTES', 30 * 1024 * 1024 * 1024),
   CACHE_ROOT: process.env.CACHE_ROOT || '/cache',
+  WEBSEED_IDLE_TTL_MS: num('WEBSEED_IDLE_TTL_MS', 10 * 60_000),
+  MAX_CACHE_BYTES: num('MAX_CACHE_BYTES', 25 * 1024 * 1024 * 1024),
   METADATA_TIMEOUT_MS: num('METADATA_TIMEOUT_MS', 30_000),
   STALL_TIMEOUT_MS: num('STALL_TIMEOUT_MS', 120_000),
   MAX_DURATION_MS: num('MAX_DURATION_MS', 4 * 60 * 60_000),
@@ -60,6 +61,23 @@ client.on('error', err => console.error('[webtorrent] client error:', err?.messa
 /** infoHash -> { torrent, refs, error } — refcounted so parallel requests for
  *  the same torrent share one download; the torrent is destroyed at refs 0. */
 const torrents = new Map()
+
+function cachedBytes () {
+  let total = 0
+  for (const entry of torrents.values()) total += entry.torrent?.length || 0
+  return total
+}
+
+function evictIdleTorrents () {
+  for (const [hash, entry] of [...torrents]) {
+    if (cachedBytes() <= CONFIG.MAX_CACHE_BYTES) break
+    if (entry.refs > 0) continue
+    clearTimeout(entry.idleTimer)
+    torrents.delete(hash)
+    try { entry.torrent?.destroy() } catch { /* already gone */ }
+    fs.rm(path.join(CONFIG.CACHE_ROOT, hash), { recursive: true, force: true }).catch(() => {})
+  }
+}
 
 let activeCount = 0
 const perIp = new Map()
@@ -277,7 +295,7 @@ async function handleDownload (req, res) {
   let durationTimer = null
   let onDownload = null
   let lastProgress = Date.now()
-  let activeClient = client
+  const startedAt = Date.now()
 
   const release = () => {
     if (released) return
@@ -287,17 +305,18 @@ async function handleDownload (req, res) {
     if (onDownload && torrent) torrent.off('download', onDownload)
     if (stream && typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy()
     if (entry) {
-      if (entry.dedicated) {
-        // Per-request client: only the pieces needed for this Range are held
-        // in memory, so a 100 GB torrent still costs a few MB.
-        try { activeClient.destroy() } catch { /* already gone */ }
-      } else {
-        entry.refs--
-        if (entry.refs <= 0) {
+      entry.refs--
+      entry.lastUsed = Date.now()
+      if (entry.refs <= 0) {
+        // Keep the cache warm between libtorrent's many small piece requests;
+        // destroy it after an idle period instead of after every Range.
+        clearTimeout(entry.idleTimer)
+        entry.idleTimer = setTimeout(() => {
+          if (entry.refs > 0) return
           torrents.delete(infoHash)
           try { entry.torrent?.destroy() } catch { /* already gone */ }
           fs.rm(path.join(CONFIG.CACHE_ROOT, infoHash), { recursive: true, force: true }).catch(() => {})
-        }
+        }, req.isWebSeed ? CONFIG.WEBSEED_IDLE_TTL_MS : 1000)
       }
     }
     activeCount--
@@ -313,30 +332,23 @@ async function handleDownload (req, res) {
       maxWebConns: 8,
       uploads: 4
     }
-    if (req.isWebSeed) {
-      // Stream-through: one short-lived client per Range request. No shared
-      // refcount, no whole-file disk cache, bounded RAM per request.
-      activeClient = new WebTorrent(CLIENT_OPTS)
-      activeClient.on('error', err => console.error('[webtorrent] dedicated client:', err?.message || err))
-      addOpts.store = MemoryChunkStore
-      const fresh = activeClient.add(withTrackers(magnet), addOpts)
-      entry = { torrent: fresh, refs: 1, error: null, dedicated: true }
-      fresh.on('error', err => { entry.error = err })
-      torrent = fresh
+    // Shared, refcounted torrent with an ephemeral local disk cache. Every
+    // Range (including Hydra's web-seed piece requests) adds pieces to the
+    // same cache, so later ranges are served locally at disk speed.
+    addOpts.path = path.join(CONFIG.CACHE_ROOT, infoHash)
+    entry = torrents.get(infoHash)
+    if (entry) {
+      clearTimeout(entry.idleTimer)
     } else {
-      // Direct browser/player streams share one torrent, cached on ephemeral
-      // local disk and deleted once the last consumer disconnects.
-      addOpts.path = path.join(CONFIG.CACHE_ROOT, infoHash)
-      entry = torrents.get(infoHash)
-      if (!entry) {
-        const fresh = client.add(withTrackers(magnet), addOpts)
-        entry = { torrent: fresh, refs: 0, error: null }
-        fresh.on('error', err => { entry.error = err })
-        torrents.set(infoHash, entry)
-      }
-      entry.refs++
-      torrent = entry.torrent
+      const fresh = client.add(withTrackers(magnet), addOpts)
+      entry = { torrent: fresh, refs: 0, error: null, idleTimer: null, lastUsed: Date.now() }
+      fresh.on('error', err => { entry.error = err })
+      torrents.set(infoHash, entry)
+      evictIdleTorrents()
     }
+    entry.refs++
+    entry.lastUsed = Date.now()
+    torrent = entry.torrent
 
     await waitForMetadata(torrent, entry, CONFIG.METADATA_TIMEOUT_MS)
     if (entry.error) throw entry.error
@@ -410,6 +422,9 @@ async function handleDownload (req, res) {
     }, CONFIG.MAX_DURATION_MS)
 
     res.once('close', () => {
+      const seconds = Math.max((Date.now() - startedAt) / 1000, 0.001)
+      const mbps = (contentLength * 8) / seconds / 1_000_000
+      console.log(`[done] ${infoHash.slice(0, 12)} bytes=${contentLength} seconds=${seconds.toFixed(2)} mbps=${mbps.toFixed(2)} webseed=${!!req.isWebSeed}`)
       stream?.destroy()
       release()
     })
