@@ -51,8 +51,10 @@ it re-fetches the new magnets.
 - Progressive streaming: the response starts as soon as torrent metadata is
   resolved; pieces are fetched from peers sequentially while bytes are piped to
   the client. `Range` requests are supported for seeking.
-- Zero retention: chunks live only in `memory-chunk-store`; the torrent is
-  destroyed as soon as the last consumer disconnects.
+- Zero retention: pieces are held in an ephemeral container-local cache
+  (`/cache/<infohash>`), never a mounted volume, and the directory is deleted
+  as soon as the last consumer disconnects. This supports multi-gigabyte
+  torrents without exhausting RAM.
 - Shared, refcounted torrents: simultaneous requests for the same infohash
   share one download.
 - Limits: global concurrency, per-IP concurrency, per-IP request rate, maximum

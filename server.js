@@ -1,7 +1,8 @@
 import express from 'express'
 import { rateLimit } from 'express-rate-limit'
 import WebTorrent from 'webtorrent'
-import MemoryChunkStore from 'memory-chunk-store'
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 // ---------------------------------------------------------------------------
@@ -17,10 +18,11 @@ const CONFIG = {
   MAX_CONCURRENCY: num('MAX_CONCURRENCY', 3),
   PER_IP_LIMIT: num('PER_IP_LIMIT', 2),
   RATE_LIMIT_PER_MIN: num('RATE_LIMIT_PER_MIN', 30),
-  MAX_SIZE_BYTES: num('MAX_SIZE_BYTES', 4 * 1024 * 1024 * 1024),
+  MAX_SIZE_BYTES: num('MAX_SIZE_BYTES', 30 * 1024 * 1024 * 1024),
+  CACHE_ROOT: process.env.CACHE_ROOT || '/cache',
   METADATA_TIMEOUT_MS: num('METADATA_TIMEOUT_MS', 30_000),
-  STALL_TIMEOUT_MS: num('STALL_TIMEOUT_MS', 60_000),
-  MAX_DURATION_MS: num('MAX_DURATION_MS', 30 * 60_000),
+  STALL_TIMEOUT_MS: num('STALL_TIMEOUT_MS', 120_000),
+  MAX_DURATION_MS: num('MAX_DURATION_MS', 4 * 60 * 60_000),
   MAX_CONNS: num('MAX_CONNS', 200),
   TRACKERS: (process.env.TRACKERS || [
     'udp://tracker.opentrackr.org:1337/announce',
@@ -283,6 +285,7 @@ async function handleDownload (req, res) {
       if (entry.refs <= 0) {
         torrents.delete(infoHash)
         try { entry.torrent?.destroy() } catch { /* already gone */ }
+        fs.rm(path.join(CONFIG.CACHE_ROOT, infoHash), { recursive: true, force: true }).catch(() => {})
       }
     }
     activeCount--
@@ -295,12 +298,13 @@ async function handleDownload (req, res) {
     entry = torrents.get(infoHash)
     if (!entry) {
       const fresh = client.add(withTrackers(magnet), {
-        store: MemoryChunkStore,
+        // Ephemeral container-local disk, deleted when the torrent is destroyed.
+        // Large torrents would exhaust RAM with the in-memory chunk store.
         destroyStoreOnDestroy: true,
         strategy: 'sequential',
         maxWebConns: 8,
         uploads: 4,
-        path: '/tmp'
+        path: path.join(CONFIG.CACHE_ROOT, infoHash)
       })
       entry = { torrent: fresh, refs: 0, error: null }
       fresh.on('error', err => { entry.error = err })

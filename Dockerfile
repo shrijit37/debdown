@@ -12,8 +12,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+RUN mkdir -p /cache
 ENV NODE_ENV=production \
-    PORT=3000
+    PORT=3000 \
+    CACHE_ROOT=/cache
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
