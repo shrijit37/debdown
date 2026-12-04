@@ -61,6 +61,19 @@ it re-fetches the new magnets.
   torrent size, metadata timeout, stall timeout and hard maximum duration.
   See `.env.example` for all knobs.
 
+## Design notes
+
+This is the **hybrid** approach from the performance write-up: bytes start
+flowing as soon as metadata resolves, while chunks are cached for later range
+requests. Node streams provide backpressure so a slow client cannot exhaust
+RAM, and piece requests are refcounted so concurrent streams share one torrent.
+We deliberately use an ephemeral disk cache rather than an unbounded in-memory
+ring buffer: it is bounded by the 30 GiB size cap and deleted after the last
+consumer, and it avoids OOM on multi-gigabyte torrents. A literal zero-copy
+`splice()` pipeline is not available through WebTorrent's Node API (and TLS
+termination already happens upstream), so the goal is minimal copying, not a
+literal zero-copy promise.
+
 ## Deploy
 
 Deployed on Coolify from GitHub with the included Dockerfile. Coolify handles
