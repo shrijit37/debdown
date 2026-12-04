@@ -23,11 +23,17 @@ https://dl.shrijit.tech/magnet%3A%3Fxt%3Durn%3Abtih%3A0123456789abcdef0123456789
 
 ### Catalog endpoint
 
-`GET /json` fetches `https://wkeynhk.online/rutrackerlinux.json`, rewrites every
-magnet link it contains into a `https://dl.shrijit.tech/<url-encoded-magnet>`
-download URL, and returns the resulting JSON. The upstream response is cached
-for `JSON_CACHE_TTL_MS` (default 5 minutes) and a stale copy is served if the
-upstream is unreachable. `SOURCE_JSON_URL` and `JSON_BASE_URL` are configurable.
+`GET /json` fetches `https://wkeynhk.online/rutrackerlinux.json` and returns it
+with an extra `forwarderUris` field on every download containing the equivalent
+`https://dl.shrijit.tech/<url-encoded-magnet>` streaming URLs.
+
+The original `magnet:` links are deliberately kept in `uris`: Hydra only lists
+links from a fixed hoster whitelist and ignores plain HTTP URLs, so replacing
+the magnets would make the source show zero download options. Hydra uses the
+original magnets; `forwarderUris` is for clients/scripts that want the HTTP
+stream. The upstream response is cached for `JSON_CACHE_TTL_MS` (default 5
+minutes) and a stale copy is served if the upstream is unreachable.
+`SOURCE_JSON_URL` and `JSON_BASE_URL` are configurable.
 
 `GET /healthz` returns a JSON health check.
 

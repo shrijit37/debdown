@@ -141,8 +141,9 @@ function safeFilename (name) {
 }
 
 // ---------------------------------------------------------------------------
-// /json source proxy: rewrite every magnet link in the upstream JSON into a
-// working dl.shrijit.tech forwarder URL (path form, URL-encoded magnet).
+// /json source proxy: serve the upstream catalog with its original magnet links
+// (required for Hydra to list download options) plus `forwarderUris` containing
+// the equivalent dl.shrijit.tech streaming URLs for each download.
 // ---------------------------------------------------------------------------
 let jsonCache = { body: null, etag: null, fetchedAt: 0 }
 
@@ -150,15 +151,20 @@ function forwarderUrl (magnet) {
   return `${CONFIG.JSON_BASE_URL}/${encodeURIComponent(magnet)}`
 }
 
+// Hydra only lists links from a fixed hoster whitelist (magnet: + a few
+// sites) and ignores plain HTTP links. So `uris` must keep the original
+// magnets; the forwarder URLs are exposed in a separate field instead.
 function rewriteMagnets (value) {
-  if (typeof value === 'string') {
-    if (value.startsWith('magnet:?')) return forwarderUrl(value)
-    return value.replace(/magnet:\?[^\s"'<>]+/g, magnet => forwarderUrl(magnet))
-  }
   if (Array.isArray(value)) return value.map(rewriteMagnets)
   if (value && typeof value === 'object') {
     const out = {}
     for (const [key, item] of Object.entries(value)) out[key] = rewriteMagnets(item)
+    if (Array.isArray(value.uris)) {
+      const urls = value.uris
+        .filter(uri => typeof uri === 'string' && uri.startsWith('magnet:?'))
+        .map(forwarderUrl)
+      if (urls.length) out.forwarderUris = urls
+    }
     return out
   }
   return value
