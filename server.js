@@ -125,9 +125,17 @@ function waitForMetadata (torrent, entry, timeoutMs) {
   })
 }
 
-function chooseFile (torrent, requestedIndex) {
+function chooseFile (torrent, requestedIndex, preferredName) {
   const files = torrent.files.filter(f => f.length > 0)
   if (!files.length) return null
+  if (preferredName) {
+    const wanted = String(preferredName).toLowerCase().split('/').pop()
+    const match = files.find(f =>
+      String(f.name).toLowerCase() === wanted ||
+      String(f.path).toLowerCase().split('/').pop() === wanted
+    )
+    if (match) return match
+  }
   if (requestedIndex !== undefined) {
     const index = Number(requestedIndex)
     if (Number.isInteger(index) && files[index]) return files[index]
@@ -151,6 +159,16 @@ function forwarderUrl (magnet) {
   return `${CONFIG.JSON_BASE_URL}/${encodeURIComponent(magnet)}`
 }
 
+// Hydra's libtorrent bridge calls lt::parse_magnet_uri() and passes the result
+// to add_torrent() unchanged, so a `ws=` parameter becomes a web seed and all
+// pieces are fetched from this server instead of public peers.
+function webSeedMagnet (magnet) {
+  const parsed = parseMagnet(magnet)
+  if (!parsed) return magnet
+  const seed = `${CONFIG.JSON_BASE_URL}/ws/${parsed.infoHash}/`
+  return `${magnet}&ws=${encodeURIComponent(seed)}`
+}
+
 // Hydra only lists links from a fixed hoster whitelist (magnet: + a few
 // sites) and ignores plain HTTP links. So `uris` must keep the original
 // magnets; the forwarder URLs are exposed in a separate field instead.
@@ -160,10 +178,14 @@ function rewriteMagnets (value) {
     const out = {}
     for (const [key, item] of Object.entries(value)) out[key] = rewriteMagnets(item)
     if (Array.isArray(value.uris)) {
-      const urls = value.uris
-        .filter(uri => typeof uri === 'string' && uri.startsWith('magnet:?'))
-        .map(forwarderUrl)
-      if (urls.length) out.forwarderUris = urls
+      const magnets = value.uris.filter(uri => typeof uri === 'string' && uri.startsWith('magnet:?'))
+      if (magnets.length) {
+        // Keep the magnet scheme (Hydra lists it) but point its web seed here.
+        out.uris = value.uris.map(uri =>
+          typeof uri === 'string' && uri.startsWith('magnet:?') ? webSeedMagnet(uri) : uri
+        )
+        out.forwarderUris = magnets.map(forwarderUrl)
+      }
     }
     return out
   }
@@ -190,13 +212,17 @@ const app = express()
 app.set('trust proxy', 1)
 app.disable('x-powered-by')
 
-app.use(rateLimit({
+const httpLimiter = rateLimit({
   windowMs: 60_000,
   limit: CONFIG.RATE_LIMIT_PER_MIN,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: { error: 'Too many requests, slow down.' }
-}))
+})
+app.use((req, res, next) => {
+  if (req.path.startsWith('/ws/')) return next()
+  return httpLimiter(req, res, next)
+})
 
 app.get('/healthz', (_req, res) => {
   res.json({ ok: true, active: activeCount, torrents: torrents.size })
@@ -208,7 +234,8 @@ app.get('/', (req, res) => {
     'debdown — zero-retention magnet streamer\n\n' +
     'GET /:urlEncodedMagnet   (or /?magnet=<encoded>)\n' +
     'GET /json (also /rutrackerlinux.json)\n' +
-    '                           source catalog with forwarder URLs added\n' +
+    '                           catalog with magnets using this server as web seed\n' +
+    'GET /ws/<infohash>/<file>  BEP 19 web-seed endpoint (Range requests)\n' +
     'Optional: ?file=<index> to pick a file from a multi-file torrent\n\n' +
     'Example:\n' +
     '  /magnet%3A%3Fxt%3Durn%3Abtih%3A<40-or-64-hex-infohash>\n'
@@ -216,14 +243,17 @@ app.get('/', (req, res) => {
 })
 
 async function handleDownload (req, res) {
-  const raw = req.params.magneturl ?? req.query.magnet
+  const raw = req.webSeedMagnet ?? req.params.magneturl ?? req.query.magnet
   const parsed = raw ? parseMagnet(raw) : null
   if (!parsed) {
     return res.status(400).json({ error: 'Invalid or missing magnet link (expected magnet:?xt=urn:btih:...)' })
   }
 
   const ip = req.ip || req.socket.remoteAddress || 'unknown'
-  if (activeCount >= CONFIG.MAX_CONCURRENCY || (perIp.get(ip) || 0) >= CONFIG.PER_IP_LIMIT) {
+  // Web-seed piece requests from Hydra are numerous and short-lived; never
+  // rate-limit them, otherwise the torrent client sees 429s and falls back to
+  // public peers instead of this server.
+  if (!req.isWebSeed && (activeCount >= CONFIG.MAX_CONCURRENCY || (perIp.get(ip) || 0) >= CONFIG.PER_IP_LIMIT)) {
     res.set('Retry-After', '10')
     return res.status(429).json({ error: 'Server busy — too many concurrent downloads. Try again shortly.' })
   }
@@ -289,7 +319,7 @@ async function handleDownload (req, res) {
       throw err
     }
 
-    const file = chooseFile(torrent, req.query.file)
+    const file = chooseFile(torrent, req.query.file, req.webSeedFileName)
     if (!file) {
       const err = new Error('Torrent contains no downloadable files')
       err.status = 400
@@ -370,6 +400,24 @@ async function handleDownload (req, res) {
     }
   }
 }
+
+// BEP 19 web seed for Hydra's libtorrent client. libtorrent requests
+// <ws-base>/<torrent filename> with Range headers; the filename is only used
+// to pick the right file in multi-file torrents.
+app.get('/ws/:infohash/*rest', (req, res) => {
+  const infoHash = String(req.params.infohash || '').toLowerCase()
+  if (!/^[a-f0-9]{40}$|^[a-f0-9]{64}$/.test(infoHash)) {
+    return res.status(400).json({ error: 'Invalid infohash in web seed URL' })
+  }
+  const rest = req.params.rest
+  const tail = Array.isArray(rest) ? rest.join('/') : String(rest || '')
+  let fileName = ''
+  try { fileName = decodeURIComponent(tail.split('/').filter(Boolean).pop() || '') } catch { /* ignore */ }
+  req.webSeedFileName = fileName
+  req.webSeedMagnet = `magnet:?xt=urn:btih:${infoHash}`
+  req.isWebSeed = true
+  return handleDownload(req, res)
+})
 
 // Hydra's source importer expects a direct .json URL, so expose the same
 // catalog under several conventional file-style paths as well as /json.

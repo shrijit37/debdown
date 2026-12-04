@@ -24,16 +24,25 @@ https://dl.shrijit.tech/magnet%3A%3Fxt%3Durn%3Abtih%3A0123456789abcdef0123456789
 ### Catalog endpoint
 
 `GET /json` fetches `https://wkeynhk.online/rutrackerlinux.json` and returns it
-with an extra `forwarderUris` field on every download containing the equivalent
-`https://dl.shrijit.tech/<url-encoded-magnet>` streaming URLs.
+with every `magnet:` in `uris` given a `ws=` web seed pointing at this server:
 
-The original `magnet:` links are deliberately kept in `uris`: Hydra only lists
-links from a fixed hoster whitelist and ignores plain HTTP URLs, so replacing
-the magnets would make the source show zero download options. Hydra uses the
-original magnets; `forwarderUris` is for clients/scripts that want the HTTP
-stream. The upstream response is cached for `JSON_CACHE_TTL_MS` (default 5
-minutes) and a stale copy is served if the upstream is unreachable.
-`SOURCE_JSON_URL` and `JSON_BASE_URL` are configurable.
+```
+magnet:?xt=urn:btih:<hash>&tr=...&ws=https%3A%2F%2Fdl.shrijit.tech%2Fws%2F<hash>%2F
+```
+
+Hydra's libtorrent bridge calls `lt::parse_magnet_uri()` and passes the result
+to `add_torrent()` unchanged, so it still sees a supported `magnet:` link (and
+lists the download option) but fetches every piece from
+`GET /ws/:infohash/<filename>` on this server instead of public peers. That
+endpoint supports HTTP Range requests, which is what libtorrent web seeds use.
+A direct streaming URL is also exposed as `forwarderUris` for non-Hydra clients.
+
+The upstream response is cached for `JSON_CACHE_TTL_MS` (default 5 minutes) and
+a stale copy is served if the upstream is unreachable. `SOURCE_JSON_URL` and
+`JSON_BASE_URL` are configurable.
+
+Because the catalog content changed, remove and re-add the source in Hydra so
+it re-fetches the new magnets.
 
 `GET /healthz` returns a JSON health check.
 
