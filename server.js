@@ -233,7 +233,7 @@ app.get('/', (req, res) => {
   res.type('text/plain').send(
     'debdown — zero-retention magnet streamer\n\n' +
     'GET /:urlEncodedMagnet   (or /?magnet=<encoded>)\n' +
-    'GET /json (also /rutrackerlinux.json)\n' +
+    'GET /rutrackerlinux-ws.json (also /json)\n' +
     '                           catalog with magnets using this server as web seed\n' +
     'GET /ws/<infohash>/<file>  BEP 19 web-seed endpoint (Range requests)\n' +
     'Optional: ?file=<index> to pick a file from a multi-file torrent\n\n' +
@@ -421,7 +421,7 @@ app.get('/ws/:infohash/*rest', (req, res) => {
 
 // Hydra's source importer expects a direct .json URL, so expose the same
 // catalog under several conventional file-style paths as well as /json.
-app.get(['/json', '/json.json', '/rutrackerlinux.json', '/source.json'], async (_req, res) => {
+app.get(['/json', '/json.json', '/rutrackerlinux.json', '/source.json', '/rutrackerlinux-ws.json'], async (_req, res) => {
   const fresh = Date.now() - jsonCache.fetchedAt < CONFIG.JSON_CACHE_TTL_MS && jsonCache.body
   if (!fresh) {
     try {
