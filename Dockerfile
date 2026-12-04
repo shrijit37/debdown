@@ -7,6 +7,7 @@ RUN apt-get update \
       build-essential \
       python3 \
       cmake \
+      curl \
       ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
