@@ -2,6 +2,7 @@ import express from 'express'
 import { rateLimit } from 'express-rate-limit'
 import WebTorrent from 'webtorrent'
 import net from 'node:net'
+import { Duplex } from 'node:stream'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -47,23 +48,79 @@ const CONFIG = {
   SOURCE_JSON_URL: process.env.SOURCE_JSON_URL || 'https://wkeynhk.online/rutrackerlinux.json',
   JSON_BASE_URL: (process.env.JSON_BASE_URL || 'https://dl.shrijit.tech').replace(/\/+$/, ''),
   JSON_CACHE_TTL_MS: num('JSON_CACHE_TTL_MS', 300_000),
-  EGRESS_IPS: (process.env.EGRESS_IPS || '').split(',').map(s => s.trim()).filter(Boolean)
+  PROXY_URL: process.env.PROXY_URL || ''
 }
 
-// Rotate the local source address for WebTorrent's outgoing peer sockets when
-// the host has several secondary IPs (each with its own public egress IP).
-// Only WebTorrent calls net.connect(host, port) here; Node's HTTP stack uses
-// net.createConnection, which is a separate reference and is left untouched.
-if (CONFIG.EGRESS_IPS.length > 1) {
+// WebTorrent opens raw TCP peer sockets via net.connect({host, port}). Tunnel
+// those through the host's rotating HTTP CONNECT proxy so every peer connection
+// leaves from a different public egress IP. Node's HTTP stack uses
+// net.createConnection (a separate reference), so it is not affected.
+class ProxyTunnelSocket extends Duplex {
+  constructor (proxy, host, port) {
+    super()
+    this._proxy = net.createConnection({ host: proxy.hostname, port: Number(proxy.port) || 80 })
+    this._ready = false
+    this._pending = []
+    this._header = Buffer.alloc(0)
+    this._proxy.on('connect', () => {
+      this._proxy.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n\r\n`)
+      this.emit('connect')
+    })
+    this._proxy.on('data', chunk => {
+      if (!this._ready) {
+        this._header = Buffer.concat([this._header, chunk])
+        const end = this._header.indexOf('\r\n\r\n')
+        if (end === -1) return
+        const status = this._header.subarray(0, end).toString().split('\r\n')[0]
+        if (!/^HTTP\/1\.[01] 200/.test(status)) {
+          this.destroy(new Error(`proxy CONNECT failed: ${status}`))
+          return
+        }
+        const rest = this._header.subarray(end + 4)
+        this._header = Buffer.alloc(0)
+        this._ready = true
+        if (rest.length) this.push(rest)
+        for (const [data, cb] of this._pending.splice(0)) this._proxy.write(data, cb)
+        return
+      }
+      this.push(chunk)
+    })
+    this._proxy.on('error', err => this.destroy(err))
+    this._proxy.on('close', () => this.push(null))
+    this.once('finish', () => this._proxy.end())
+  }
+
+  _write (chunk, encoding, cb) {
+    if (this._ready) this._proxy.write(chunk, cb)
+    else this._pending.push([chunk, cb])
+  }
+
+  _read () {}
+
+  setTimeout (ms, cb) { this._proxy.setTimeout(ms, cb); return this }
+  setNoDelay (value) { this._proxy.setNoDelay(value); return this }
+  setKeepAlive (enable, ms) { this._proxy.setKeepAlive(enable, ms); return this }
+  get remoteAddress () { return this._proxy.remoteAddress }
+  get remotePort () { return this._proxy.remotePort }
+  destroy (err) {
+    if (err) this.emit('error', err)
+    try { this._proxy.destroy() } catch { /* ignore */ }
+    return super.destroy()
+  }
+}
+
+if (CONFIG.PROXY_URL) {
+  const proxy = new URL(CONFIG.PROXY_URL)
   const originalConnect = net.connect
-  let egressIndex = 0
   net.connect = (opts, connectListener) => {
-    if (opts && typeof opts === 'object' && opts.host && opts.port && !opts.localAddress) {
-      opts = { ...opts, localAddress: CONFIG.EGRESS_IPS[egressIndex++ % CONFIG.EGRESS_IPS.length] }
+    if (opts && typeof opts === 'object' && opts.host && opts.port) {
+      const socket = new ProxyTunnelSocket(proxy, opts.host, opts.port)
+      if (connectListener) socket.once('connect', connectListener)
+      return socket
     }
     return originalConnect(opts, connectListener)
   }
-  console.log(`egress rotation enabled across ${CONFIG.EGRESS_IPS.length} addresses`)
+  console.log(`peer egress via CONNECT proxy ${proxy.hostname}:${proxy.port}`)
 }
 
 // ---------------------------------------------------------------------------
