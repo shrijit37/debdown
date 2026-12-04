@@ -1,6 +1,7 @@
 import express from 'express'
 import { rateLimit } from 'express-rate-limit'
 import WebTorrent from 'webtorrent'
+import net from 'node:net'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -38,7 +39,24 @@ const CONFIG = {
   ].join(',')).split(',').map(s => s.trim()).filter(Boolean),
   SOURCE_JSON_URL: process.env.SOURCE_JSON_URL || 'https://wkeynhk.online/rutrackerlinux.json',
   JSON_BASE_URL: (process.env.JSON_BASE_URL || 'https://dl.shrijit.tech').replace(/\/+$/, ''),
-  JSON_CACHE_TTL_MS: num('JSON_CACHE_TTL_MS', 300_000)
+  JSON_CACHE_TTL_MS: num('JSON_CACHE_TTL_MS', 300_000),
+  EGRESS_IPS: (process.env.EGRESS_IPS || '').split(',').map(s => s.trim()).filter(Boolean)
+}
+
+// Rotate the local source address for WebTorrent's outgoing peer sockets when
+// the host has several secondary IPs (each with its own public egress IP).
+// Only WebTorrent calls net.connect(host, port) here; Node's HTTP stack uses
+// net.createConnection, which is a separate reference and is left untouched.
+if (CONFIG.EGRESS_IPS.length > 1) {
+  const originalConnect = net.connect
+  let egressIndex = 0
+  net.connect = (opts, connectListener) => {
+    if (opts && typeof opts === 'object' && opts.host && opts.port && !opts.localAddress) {
+      opts = { ...opts, localAddress: CONFIG.EGRESS_IPS[egressIndex++ % CONFIG.EGRESS_IPS.length] }
+    }
+    return originalConnect(opts, connectListener)
+  }
+  console.log(`egress rotation enabled across ${CONFIG.EGRESS_IPS.length} addresses`)
 }
 
 // ---------------------------------------------------------------------------
@@ -46,7 +64,8 @@ const CONFIG = {
 // ---------------------------------------------------------------------------
 const CLIENT_OPTS = {
   maxConns: CONFIG.MAX_CONNS,
-  utp: true,
+  // uTP sockets cannot be bound to a chosen local address; TCP can.
+  utp: false,
   dht: true,
   lsd: true,
   utPex: true,
