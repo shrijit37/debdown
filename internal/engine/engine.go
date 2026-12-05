@@ -207,6 +207,32 @@ func (s *Session) ConnectPeers(peers []string) int {
 	return n
 }
 
+// ForceRecheck makes libtorrent re-read the payload, so pieces whose bytes were
+// punched out of the cache file are marked missing and can be downloaded again.
+func (s *Session) ForceRecheck() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ptr != nil {
+		C.lt_force_recheck(s.ptr)
+	}
+}
+
+// FlushCache asks libtorrent to write its pending blocks out before the caller
+// punches holes in the payload file.
+func (s *Session) FlushCache() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ptr != nil {
+		C.lt_flush_cache(s.ptr)
+	}
+}
+
+// Checking reports whether libtorrent is still hashing the payload.
+func (s *Session) Checking() bool {
+	st := s.Status()
+	return st.State == 0 || st.State == 1 || st.State == 6 || st.State == 7
+}
+
 // HavePiece reports whether a piece is downloaded and hash-verified.
 func (s *Session) HavePiece(piece int) bool {
 	s.mu.Lock()

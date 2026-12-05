@@ -37,10 +37,19 @@ adds a `forwarderUris` array. The catalog itself is served from `JSON_BASE_URL`
   `PREFETCH_PIECES` and `MAX_CACHE_BYTES`, so a 16 MiB request cannot pull
   hundreds of MiB.
 - Every tracker in the magnet is scraped out-of-band (BEP 15 UDP and HTTP) in
-  parallel and the returned peers are dialed immediately; libtorrent alone can
-  sit on a stale peer list for a minute or more on a cold torrent.
+  parallel and the returned peers are dialed immediately, starting *before* the
+  metadata wait; libtorrent alone can sit on a stale peer list for a minute or
+  more on a cold torrent. The scrape repeats while the torrent is active.
 - Outgoing handshakes are pinned to MSE/PE because most healthy peers in the
-  target swarm reject plaintext.
+  target swarm reject plaintext. uTP is enabled in direct mode (`PROXY_URL=none`)
+  and disabled when an HTTP CONNECT proxy is configured, since uTP is UDP and
+  would bypass the proxy.
+- Streaming a file larger than the cache stays bounded: once the verified
+  download passes `MAX_CACHE_BYTES`, pieces more than `EVICT_KEEP_BEHIND_PIECES`
+  behind the read head are punched out of the tmpfs file with
+  `fallocate(PUNCH_HOLE)`. A backward seek into a punched region triggers a
+  recheck so those pieces are downloaded again. Verified end-to-end: an
+  eviction-limited stream is byte-identical to an unlimited one.
 - The janitor drops the session when the verified download exceeds
   `MAX_CACHE_BYTES` or the torrent has been idle for `WEBSEED_IDLE_TTL_MS`.
   Dropping the session removes the cache directory: nothing is retained.
@@ -53,6 +62,7 @@ adds a `forwarderUris` array. The catalog itself is served from `JSON_BASE_URL`
 | `CACHE_ROOT` | `/cache` | tmpfs path for in-flight pieces |
 | `MAX_CACHE_BYTES` | `5368709120` | drop the session after this much verified data |
 | `PREFETCH_PIECES` | `24` | download-ahead window, in pieces |
+| `EVICT_KEEP_BEHIND_PIECES` | `32` | pieces kept behind the read head before hole-punching |
 | `IMMEDIATE_PIECES` | `16` | pieces given zero deadline delay |
 | `MAX_CONCURRENCY` | `1` | simultaneous direct downloads |
 | `PER_IP_LIMIT` | `2` | simultaneous direct downloads per IP |

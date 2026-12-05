@@ -58,6 +58,10 @@ int lt_file_info(LtSession* s, int index, LtFile* out);
 int lt_set_window(LtSession* s, int start_piece, int end_piece, int immediate_pieces);
 /* Ask libtorrent to dial a peer we discovered out-of-band (tracker scrape). */
 int lt_connect_peer(LtSession* s, const char* ip, int port);
+/* Force libtorrent to re-read the payload and drop evicted pieces. */
+void lt_force_recheck(LtSession* s);
+/* Flush libtorrent's disk write cache before punching holes. */
+void lt_flush_cache(LtSession* s);
 int lt_have_piece(LtSession* s, int piece);
 int lt_is_initialized(LtSession* s);
 int64_t lt_downloaded(LtSession* s);

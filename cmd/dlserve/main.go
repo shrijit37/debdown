@@ -59,6 +59,7 @@ func configFromEnv() api.Config {
 		MaxConns:        envInt("MAX_CONNS", 1000),
 		MaxWebseedConns: envInt("MAX_WEBSEED_CONNS", 24),
 		WebseedPerIP:    envInt("WEBSEED_PER_IP", 16),
+		EvictKeepBehind: envInt("EVICT_KEEP_BEHIND_PIECES", 32),
 		// Direct peer TCP is both faster and more robust here than tunnelling
 		// through the host egress relay; set PROXY_URL only to opt in.
 		ProxyURL:        envString("PROXY_URL", "none"),

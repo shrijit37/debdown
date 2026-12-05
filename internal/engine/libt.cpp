@@ -102,10 +102,12 @@ LtSession* lt_session_new(const char* save_path, int listen_port, int conn_limit
     sp.set_int(lt::settings_pack::max_allowed_in_request_queue, 2000);
     sp.set_int(lt::settings_pack::request_queue_time, 1);
     sp.set_int(lt::settings_pack::piece_timeout, 5);
-    // Keep all peer traffic on TCP so it can be tunneled through the rotating
-    // HTTP CONNECT egress proxy. uTP would bypass it.
-    sp.set_bool(lt::settings_pack::enable_outgoing_utp, false);
-    sp.set_bool(lt::settings_pack::enable_incoming_utp, false);
+    // uTP is only safe without an HTTP CONNECT proxy (uTP is UDP and would
+    // bypass it). Direct mode is the production path, and a large share of
+    // rutracker peers are uTP-first, so enable it there.
+    bool use_proxy = (proxy_host && proxy_host[0] && proxy_port > 0);
+    sp.set_bool(lt::settings_pack::enable_outgoing_utp, !use_proxy);
+    sp.set_bool(lt::settings_pack::enable_incoming_utp, !use_proxy);
 
     auto ses = std::make_unique<lt::session>(sp);
 
@@ -335,6 +337,16 @@ int lt_connect_peer(LtSession* s, const char* ip, int port) {
   } catch (...) {
     return -1;
   }
+}
+
+void lt_force_recheck(LtSession* s) {
+  if (!s || !s->h.is_valid()) return;
+  try { s->h.force_recheck(); } catch (...) {}
+}
+
+void lt_flush_cache(LtSession* s) {
+  if (!s || !s->h.is_valid()) return;
+  try { s->h.flush_cache(); } catch (...) {}
 }
 
 int lt_have_piece(LtSession* s, int piece) {

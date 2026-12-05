@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/shrijit37/debdown/internal/engine"
@@ -32,6 +33,7 @@ type Config struct {
 	MaxConns        int
 	MaxWebseedConns int
 	WebseedPerIP    int
+	EvictKeepBehind int
 	ProxyURL        string
 	TorrentPort     int
 	MetadataTimeout time.Duration
@@ -109,19 +111,20 @@ func (s *Server) Handler() http.Handler {
 // ---------------------------------------------------------------------------
 
 type Manager struct {
-	ensureMu   sync.Mutex
-	peerMu     sync.Mutex
-	mu         sync.Mutex
-	peerCancel context.CancelFunc
-	peerID     [20]byte
-	cfg        Config
-	sess       *engine.Session
-	hash       string
-	magnet     string
-	dir        string
-	readers    int
-	lastPiece  int
-	lastUsed   time.Time
+	ensureMu       sync.Mutex
+	peerMu         sync.Mutex
+	mu             sync.Mutex
+	peerCancel     context.CancelFunc
+	peerID         [20]byte
+	cfg            Config
+	sess           *engine.Session
+	hash           string
+	magnet         string
+	dir            string
+	readers        int
+	lastPiece      int
+	evictedThrough int
+	lastUsed       time.Time
 }
 
 func newManager(cfg Config) *Manager {
@@ -175,6 +178,11 @@ func (m *Manager) Ensure(hash, magnet string) (*engine.Session, error) {
 		return nil, err
 	}
 
+	// libtorrent's own tracker path can sit on stale peers for a minute or
+	// more, and until we have metadata there is nothing to stream. Scrape and
+	// dial peers immediately instead of waiting for the metadata loop.
+	m.startPeerBootstrap(es, hash, full)
+
 	deadline := time.Now().Add(m.cfg.MetadataTimeout)
 	for {
 		st := es.Status()
@@ -198,14 +206,11 @@ func (m *Manager) Ensure(hash, magnet string) (*engine.Session, error) {
 	m.magnet = magnet
 	m.dir = dir
 	m.lastPiece = 0
+	m.evictedThrough = 0
 	m.readers = 1
 	m.lastUsed = time.Now()
 	m.mu.Unlock()
 
-	// libtorrent's own tracker path can sit on stale peers for minutes. Feed it
-	// a freshly scraped peer list right away, then refresh while this torrent
-	// is the active one.
-	m.startPeerBootstrap(es, hash, full)
 	return es, nil
 }
 
@@ -222,6 +227,10 @@ func (m *Manager) startPeerBootstrap(es *engine.Session, hash, magnet string) {
 	var ih [20]byte
 	copy(ih[:], raw)
 	left := es.Status().TotalSize
+	if left <= 0 {
+		// Before metadata we have no size; 0 would announce us as a seed.
+		left = 1
+	}
 
 	m.peerMu.Lock()
 	if m.peerCancel != nil {
@@ -307,6 +316,29 @@ func (m *Manager) SetLastPiece(p int) {
 	m.mu.Unlock()
 }
 
+// EvictedThrough is the first piece still resident in the cache file.
+func (m *Manager) EvictedThrough() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.evictedThrough
+}
+
+func (m *Manager) SetEvictedThrough(p int) {
+	m.mu.Lock()
+	if p > m.evictedThrough {
+		m.evictedThrough = p
+	}
+	m.mu.Unlock()
+}
+
+// ResetEvictedThrough moves the watermark backwards after a recheck so a
+// backward seek can re-download from the requested piece.
+func (m *Manager) ResetEvictedThrough(p int) {
+	m.mu.Lock()
+	m.evictedThrough = p
+	m.mu.Unlock()
+}
+
 func (m *Manager) Snapshot() (hash string, readers int, lastPiece int, lastUsed time.Time, installed bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -364,6 +396,7 @@ func (m *Manager) dropLocked() {
 	m.magnet = ""
 	m.dir = ""
 	m.lastPiece = 0
+	m.evictedThrough = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -544,12 +577,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleDebug(w http.ResponseWriter, _ *http.Request) {
 	hash, readers, lastPiece, lastUsed, installed := s.mgr.Snapshot()
 	out := map[string]interface{}{
-		"torrent":    hash,
-		"installed":  installed,
-		"readers":    readers,
-		"last_piece": lastPiece,
-		"idle_s":     time.Since(lastUsed).Seconds(),
-		"cache_root": s.cfg.CacheRoot,
+		"torrent":         hash,
+		"installed":       installed,
+		"readers":         readers,
+		"last_piece":      lastPiece,
+		"idle_s":          time.Since(lastUsed).Seconds(),
+		"cache_root":      s.cfg.CacheRoot,
+		"webseed_active":  s.webseedActive.Load(),
+		"evicted_through": s.mgr.EvictedThrough(),
 	}
 	if installed {
 		out["status"] = s.mgr.Status()
@@ -701,6 +736,18 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 		lastPiece = st.NumPieces - 1
 	}
 
+	// A backward seek into an evicted region must make libtorrent forget those
+	// pieces before we can download them again.
+	if firstPiece < s.mgr.EvictedThrough() {
+		sess.ForceRecheck()
+		s.mgr.ResetEvictedThrough(firstPiece)
+		time.Sleep(200 * time.Millisecond)
+		deadline := time.Now().Add(45 * time.Second)
+		for sess.Checking() && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
 	sess.SetWindow(firstPiece, s.prefetchEnd(firstPiece, lastPiece, pl), s.cfg.ImmediatePieces)
 	s.mgr.SetLastPiece(firstPiece)
 
@@ -712,7 +759,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 	}
 
 	absPath := filepath.Join(sess.SavePath(), filepath.FromSlash(file.Path))
-	f, err := os.Open(absPath)
+	f, err := os.OpenFile(absPath, os.O_RDWR, 0)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "open piece file: " + err.Error()})
 		return
@@ -784,6 +831,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 			off += n
 			rem -= n
 		}
+		s.maybeEvict(sess, f, p, file, pl)
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -795,6 +843,60 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 	}
 	mbps := float64(length) * 8 / seconds / 1e6
 	fmt.Printf("[done] %s file=%q bytes=%d seconds=%.2f mbps=%.2f webseed=%v\n", short, file.Name, length, seconds, mbps, webseed)
+}
+
+const (
+	fallocKeepSize  = 0x01
+	fallocPunchHole = 0x02
+)
+
+// maybeEvict punches already-served pieces out of the RAM cache once the
+// verified download exceeds the cache budget. Keeping a few dozen pieces behind
+// the read head gives the disk thread time to flush them first.
+func (s *Server) maybeEvict(sess *engine.Session, f *os.File, p int, file engine.File, pl int64) {
+	if s.cfg.MaxCacheBytes <= 0 || pl <= 0 || file.Length <= 0 {
+		return
+	}
+	if sess.Downloaded() <= s.cfg.MaxCacheBytes {
+		return
+	}
+	keep := s.cfg.EvictKeepBehind
+	if keep < 2 {
+		keep = 2
+	}
+	through := p - keep
+	prev := s.mgr.EvictedThrough()
+	if through <= prev {
+		return
+	}
+	sess.FlushCache()
+	for q := prev; q < through; q++ {
+		lo := int64(q) * pl
+		hi := lo + pl
+		if hi <= file.Offset || lo >= file.Offset+file.Length {
+			continue
+		}
+		if lo < file.Offset {
+			lo = file.Offset
+		}
+		if hi > file.Offset+file.Length {
+			hi = file.Offset + file.Length
+		}
+		alo := lo - file.Offset
+		ahi := hi - file.Offset
+		// tmpfs rejects unaligned hole punches.
+		if rem := alo % 4096; rem != 0 {
+			alo += 4096 - rem
+		}
+		if rem := ahi % 4096; rem != 0 {
+			ahi -= rem
+		}
+		if ahi > alo {
+			_ = syscall.Fallocate(int(f.Fd()),
+				fallocKeepSize|fallocPunchHole, alo, ahi-alo)
+		}
+	}
+	s.mgr.SetEvictedThrough(through)
 }
 
 // prefetchEnd bounds the download-ahead window to the requested range plus one
