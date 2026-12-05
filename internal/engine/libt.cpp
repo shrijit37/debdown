@@ -82,6 +82,12 @@ LtSession* lt_session_new(const char* save_path, int listen_port, int conn_limit
     sp.set_int(lt::settings_pack::peer_connect_timeout, 8);
     sp.set_int(lt::settings_pack::handshake_timeout, 8);
     sp.set_int(lt::settings_pack::request_timeout, 20);
+    // A streaming window is often momentarily "finished" between the client's
+    // range requests. libtorrent's defaults then treat every seed as
+    // uninteresting and close the connection after ~60 s, so the next range
+    // pays a full reconnect. Keep idle seed connections alive instead.
+    sp.set_int(lt::settings_pack::inactivity_timeout, 3600);
+    sp.set_bool(lt::settings_pack::close_redundant_connections, false);
     // We dial a whole scraped peer list at once; the defaults serialize these
     // behind a small half-open window, so a handful of dead peers can stall a
     // cold torrent for minutes.
