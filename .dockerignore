@@ -1,6 +1,9 @@
 node_modules
 .git
 .gitignore
-*.log
-.env
+*.mjs
+server.js
+package.json
+package-lock.json
 README.md
+.env*

@@ -2,3 +2,8 @@ node_modules/
 .env
 *.log
 .DS_Store
+
+# Go build output
+/dlserve
+*.test
+*.bin
