@@ -31,8 +31,7 @@ struct LtSession {
   std::string infohash;
   std::string last_error;
   bool initialized = false;
-  int window_start = -1;
-  int window_end = -1;
+  std::vector<std::pair<int, int>> windows;
   int num_pieces = 0;
   int piece_length = 0;
 };
@@ -57,6 +56,10 @@ static void drain_alerts(LtSession* s) {
       set_error(s, e->error.message());
     } else if (auto* e = lt::alert_cast<lt::metadata_failed_alert>(a)) {
       set_error(s, "metadata failed");
+    } else if (auto* e = lt::alert_cast<lt::peer_disconnected_alert>(a)) {
+      std::fprintf(stderr, "[peer] disconnect %s: %s\n",
+                   e->endpoint.address().to_string().c_str(),
+                   e->message().c_str());
     }
   }
 }
@@ -69,7 +72,8 @@ LtSession* lt_session_new(const char* save_path, int listen_port, int conn_limit
   try {
     lt::settings_pack sp;
     sp.set_int(lt::settings_pack::alert_mask,
-               lt::alert_category::error | lt::alert_category::storage);
+               lt::alert_category::error | lt::alert_category::storage |
+                   lt::alert_category::peer);
     sp.set_str(lt::settings_pack::listen_interfaces,
                "0.0.0.0:" + std::to_string(listen_port));
     sp.set_int(lt::settings_pack::connections_limit, conn_limit);
@@ -172,8 +176,7 @@ int lt_add_magnet(LtSession* s, const char* uri, const char* infohash) {
     s->infohash = hash;
     s->last_error.clear();
     s->initialized = false;
-    s->window_start = -1;
-    s->window_end = -1;
+    s->windows.clear();
     return 0;
   } catch (const std::exception& e) {
     set_error(s, std::string("add_magnet exception: ") + e.what());
@@ -291,41 +294,65 @@ int lt_file_info(LtSession* s, int index, LtFile* out) {
   }
 }
 
-int lt_set_window(LtSession* s, int start_piece, int end_piece, int immediate_pieces) {
+// lt_set_windows applies the union of every live reader's window. A torrent can
+// have several concurrent HTTP range readers (Hydra opens one per file chunk),
+// and a single "current window" made them cancel each other's piece requests,
+// which caused peers to disconnect. n == 0 clears all priorities.
+int lt_set_windows(LtSession* s, const int* starts, const int* ends, int n,
+                   int immediate_pieces) {
   if (!s || !s->h.is_valid() || !s->initialized) return -1;
   try {
-    if (start_piece < 0) start_piece = 0;
-    if (end_piece >= s->num_pieces) end_piece = s->num_pieces - 1;
-    if (end_piece < start_piece) return -1;
     if (immediate_pieces < 1) immediate_pieces = 1;
+    std::vector<std::pair<int, int>> next;
+    for (int i = 0; i < n; ++i) {
+      int a = starts[i];
+      int b = ends[i];
+      if (a < 0) a = 0;
+      if (b >= s->num_pieces) b = s->num_pieces - 1;
+      if (b < a) continue;
+      next.emplace_back(a, b);
+    }
 
-    if (s->window_start >= 0) {
-      for (int p = s->window_start; p <= s->window_end; ++p) {
-        if (p < start_piece || p > end_piece) {
+    auto in_next = [&next](int p) {
+      for (auto const& r : next) {
+        if (p >= r.first && p <= r.second) return true;
+      }
+      return false;
+    };
+
+    // Drop pieces that were wanted by an older reader but not by any live one.
+    for (auto const& w : s->windows) {
+      for (int p = w.first; p <= w.second; ++p) {
+        if (!in_next(p)) {
           s->h.piece_priority(lt::piece_index_t(p), lt::dont_download);
           s->h.reset_piece_deadline(lt::piece_index_t(p));
         }
       }
     }
 
-    for (int p = start_piece; p <= end_piece; ++p) {
-      s->h.piece_priority(lt::piece_index_t(p), lt::top_priority);
-      int offset = p - start_piece;
-      int delay = offset < immediate_pieces ? 0 : offset * 150;
-      if (delay > 60000) delay = 60000;
-      s->h.set_piece_deadline(lt::piece_index_t(p), delay,
-                              lt::torrent_handle::alert_when_available);
+    for (auto const& r : next) {
+      for (int p = r.first; p <= r.second; ++p) {
+        s->h.piece_priority(lt::piece_index_t(p), lt::top_priority);
+        int offset = p - r.first;
+        int delay = offset < immediate_pieces ? 0 : offset * 150;
+        if (delay > 60000) delay = 60000;
+        s->h.set_piece_deadline(lt::piece_index_t(p), delay,
+                                lt::torrent_handle::alert_when_available);
+      }
     }
 
-    s->window_start = start_piece;
-    s->window_end = end_piece;
+    s->windows = std::move(next);
     return 0;
   } catch (const std::exception& e) {
-    set_error(s, std::string("set_window exception: ") + e.what());
+    set_error(s, std::string("set_windows exception: ") + e.what());
     return -1;
   } catch (...) {
     return -1;
   }
+}
+
+int lt_set_window(LtSession* s, int start_piece, int end_piece, int immediate_pieces) {
+  return lt_set_windows(s, &start_piece, &end_piece, 1, immediate_pieces);
 }
 
 int lt_connect_peer(LtSession* s, const char* ip, int port) {

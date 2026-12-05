@@ -125,6 +125,15 @@ type Manager struct {
 	lastPiece      int
 	evictedThrough int
 	lastUsed       time.Time
+	winMu          sync.Mutex
+	windows        map[int64]readerWindow
+	winSeq         atomic.Int64
+}
+
+// readerWindow is one live HTTP range reader's current piece window.
+type readerWindow struct {
+	start, end int
+	at         time.Time
 }
 
 func newManager(cfg Config) *Manager {
@@ -339,6 +348,69 @@ func (m *Manager) ResetEvictedThrough(p int) {
 	m.mu.Unlock()
 }
 
+// NewReaderWindow registers a range reader and returns its id.
+func (m *Manager) NewReaderWindow() int64 { return m.winSeq.Add(1) }
+
+// SetReaderWindow updates one reader's window and applies the union of every
+// live reader's window. Hydra opens several concurrent ranges (one per file
+// chunk); a single shared window made them cancel each other's requests.
+func (m *Manager) SetReaderWindow(id int64, sess *engine.Session, start, end, immediate int) {
+	m.winMu.Lock()
+	defer m.winMu.Unlock()
+	if m.windows == nil {
+		m.windows = make(map[int64]readerWindow)
+	}
+	now := time.Now()
+	for k, w := range m.windows {
+		// Longer than PieceTimeout so an active reader is never pruned mid-wait.
+		if now.Sub(w.at) > 10*time.Minute {
+			delete(m.windows, k)
+		}
+	}
+	m.windows[id] = readerWindow{start: start, end: end, at: now}
+	for len(m.windows) > 16 {
+		var oldest int64
+		var oldestAt time.Time
+		first := true
+		for k, w := range m.windows {
+			if first || w.at.Before(oldestAt) {
+				oldest, oldestAt, first = k, w.at, false
+			}
+		}
+		delete(m.windows, oldest)
+	}
+	starts := make([]int, 0, len(m.windows))
+	ends := make([]int, 0, len(m.windows))
+	for _, w := range m.windows {
+		starts = append(starts, w.start)
+		ends = append(ends, w.end)
+	}
+	sess.SetWindows(starts, ends, immediate)
+}
+
+// ClearReaderWindow removes a finished reader and re-applies the union.
+func (m *Manager) ClearReaderWindow(id int64, sess *engine.Session, immediate int) {
+	m.winMu.Lock()
+	defer m.winMu.Unlock()
+	delete(m.windows, id)
+	starts := make([]int, 0, len(m.windows))
+	ends := make([]int, 0, len(m.windows))
+	for _, w := range m.windows {
+		starts = append(starts, w.start)
+		ends = append(ends, w.end)
+	}
+	if sess != nil {
+		sess.SetWindows(starts, ends, immediate)
+	}
+}
+
+// WindowCount reports how many reader windows are live.
+func (m *Manager) WindowCount() int {
+	m.winMu.Lock()
+	defer m.winMu.Unlock()
+	return len(m.windows)
+}
+
 func (m *Manager) Snapshot() (hash string, readers int, lastPiece int, lastUsed time.Time, installed bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -385,6 +457,9 @@ func (m *Manager) collect() {
 
 func (m *Manager) dropLocked() {
 	m.stopPeerBootstrap()
+	m.winMu.Lock()
+	m.windows = nil
+	m.winMu.Unlock()
 	if m.sess != nil {
 		m.sess.Close()
 		m.sess = nil
@@ -585,6 +660,7 @@ func (s *Server) handleDebug(w http.ResponseWriter, _ *http.Request) {
 		"cache_root":      s.cfg.CacheRoot,
 		"webseed_active":  s.webseedActive.Load(),
 		"evicted_through": s.mgr.EvictedThrough(),
+		"reader_windows":  s.mgr.WindowCount(),
 	}
 	if installed {
 		out["status"] = s.mgr.Status()
@@ -695,6 +771,8 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 	}
 	// Ensure registers this reader; EndRead must always run.
 	defer s.mgr.EndRead()
+	winID := s.mgr.NewReaderWindow()
+	defer s.mgr.ClearReaderWindow(winID, sess, s.cfg.ImmediatePieces)
 
 	files := sess.Files()
 	file, ok := pickFile(files, r.URL.Query().Get("file"), fileHint)
@@ -748,7 +826,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 		}
 	}
 
-	sess.SetWindow(firstPiece, s.prefetchEnd(firstPiece, lastPiece, pl), s.cfg.ImmediatePieces)
+	s.mgr.SetReaderWindow(winID, sess, firstPiece, s.prefetchEnd(firstPiece, lastPiece, pl), s.cfg.ImmediatePieces)
 	s.mgr.SetLastPiece(firstPiece)
 
 	// Wait for the first piece before committing headers, so a cold torrent can
@@ -799,7 +877,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, hash, fileHin
 			return
 		}
 		if (p-firstPiece)%8 == 0 {
-			sess.SetWindow(p, s.prefetchEnd(p, lastPiece, pl), s.cfg.ImmediatePieces)
+			s.mgr.SetReaderWindow(winID, sess, p, s.prefetchEnd(p, lastPiece, pl), s.cfg.ImmediatePieces)
 			s.mgr.SetLastPiece(p)
 		}
 

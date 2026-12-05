@@ -180,6 +180,29 @@ func (s *Session) SetWindow(start, end, immediate int) bool {
 	return C.lt_set_window(s.ptr, C.int(start), C.int(end), C.int(immediate)) == 0
 }
 
+// SetWindows applies the union of every live reader's window. Pieces outside
+// the union are demoted, so several concurrent ranges share the swarm instead
+// of cancelling each other.
+func (s *Session) SetWindows(starts, ends []int, immediate int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ptr == nil {
+		return false
+	}
+	cs := make([]C.int, len(starts))
+	ce := make([]C.int, len(ends))
+	for i := range starts {
+		cs[i] = C.int(starts[i])
+		ce[i] = C.int(ends[i])
+	}
+	var sp, ep *C.int
+	if len(cs) > 0 {
+		sp = &cs[0]
+		ep = &ce[0]
+	}
+	return C.lt_set_windows(s.ptr, sp, ep, C.int(len(cs)), C.int(immediate)) == 0
+}
+
 // ConnectPeers dials peers discovered by an out-of-band tracker announce.
 func (s *Session) ConnectPeers(peers []string) int {
 	s.mu.Lock()

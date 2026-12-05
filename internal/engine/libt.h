@@ -56,6 +56,9 @@ int lt_file_info(LtSession* s, int index, LtFile* out);
 /* Prioritize and deadline pieces [start, end], with the first immediate_pieces
  * requested immediately. Everything outside the previous window is dropped. */
 int lt_set_window(LtSession* s, int start_piece, int end_piece, int immediate_pieces);
+/* Apply the union of all live reader windows. n == 0 clears every priority. */
+int lt_set_windows(LtSession* s, const int* starts, const int* ends, int n,
+                   int immediate_pieces);
 /* Ask libtorrent to dial a peer we discovered out-of-band (tracker scrape). */
 int lt_connect_peer(LtSession* s, const char* ip, int port);
 /* Force libtorrent to re-read the payload and drop evicted pieces. */
