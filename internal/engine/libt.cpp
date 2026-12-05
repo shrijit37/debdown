@@ -203,7 +203,10 @@ int lt_status(LtSession* s, LtStatus* out) {
     out->num_peers = st.num_peers;
     out->num_seeds = st.num_seeds;
     out->download_rate = st.download_rate;
-    out->downloaded = st.total_wanted_done;
+    // total_wanted_done tracks only the *currently wanted* pieces, so it drops
+    // when the streaming window moves. Cache accounting needs the cumulative
+    // payload bytes received in this session.
+    out->downloaded = st.total_payload_download;
     out->uploaded = st.total_upload;
     out->progress = st.progress;
     out->state = static_cast<int>(st.state);
@@ -366,7 +369,7 @@ int64_t lt_downloaded(LtSession* s) {
   if (!s || !s->h.is_valid()) return 0;
   try {
     auto st = s->h.status(lt::torrent_handle::query_accurate_download_counters);
-    return st.total_wanted_done;
+    return st.total_payload_download;
   } catch (...) {
     return 0;
   }
