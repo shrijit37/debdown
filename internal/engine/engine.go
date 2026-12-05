@@ -30,20 +30,21 @@ type Options struct {
 
 // Status is a point-in-time view of the active torrent.
 type Status struct {
-	HasMetadata  bool
-	Error        string
-	NumPieces    int
-	PieceLength  int
-	TotalSize    int64
-	NumPeers     int
-	NumSeeds     int
-	DownloadRate int64
-	Downloaded   int64
-	Uploaded     int64
-	Progress     float64
-	State        int
-	Finished     bool
-	Seeding      bool
+	HasMetadata      bool
+	Error            string
+	NumPieces        int
+	DownloadedPieces int
+	PieceLength      int
+	TotalSize        int64
+	NumPeers         int
+	NumSeeds         int
+	DownloadRate     int64
+	Downloaded       int64
+	Uploaded         int64
+	Progress         float64
+	State            int
+	Finished         bool
+	Seeding          bool
 }
 
 // File is one file inside the torrent. Offset is the global byte offset.
@@ -118,19 +119,20 @@ func (s *Session) Status() Status {
 	C.lt_status(s.ptr, &cs)
 
 	st := Status{
-		HasMetadata:  cs.has_metadata != 0,
-		NumPieces:    int(cs.num_pieces),
-		PieceLength:  int(cs.piece_length),
-		TotalSize:    int64(cs.total_size),
-		NumPeers:     int(cs.num_peers),
-		NumSeeds:     int(cs.num_seeds),
-		DownloadRate: int64(cs.download_rate),
-		Downloaded:   int64(cs.downloaded),
-		Uploaded:     int64(cs.uploaded),
-		Progress:     float64(cs.progress),
-		State:        int(cs.state),
-		Finished:     cs.is_finished != 0,
-		Seeding:      cs.is_seeding != 0,
+		HasMetadata:      cs.has_metadata != 0,
+		NumPieces:        int(cs.num_pieces),
+		DownloadedPieces: int(cs.downloaded_pieces),
+		PieceLength:      int(cs.piece_length),
+		TotalSize:        int64(cs.total_size),
+		NumPeers:         int(cs.num_peers),
+		NumSeeds:         int(cs.num_seeds),
+		DownloadRate:     int64(cs.download_rate),
+		Downloaded:       int64(cs.downloaded),
+		Uploaded:         int64(cs.uploaded),
+		Progress:         float64(cs.progress),
+		State:            int(cs.state),
+		Finished:         cs.is_finished != 0,
+		Seeding:          cs.is_seeding != 0,
 	}
 	if cs.has_error != 0 {
 		st.Error = C.GoString((*C.char)(unsafe.Pointer(&cs.error[0])))

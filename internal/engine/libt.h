@@ -13,7 +13,8 @@ typedef struct {
   int has_metadata;
   int has_error;
   char error[512];
-  int num_pieces;
+  int num_pieces;          /* total pieces in the torrent */
+  int downloaded_pieces;   /* pieces this client has verified */
   int piece_length;
   int64_t total_size;
   int num_peers;

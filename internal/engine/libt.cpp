@@ -196,7 +196,8 @@ int lt_status(LtSession* s, LtStatus* out) {
 
     lt::torrent_status st = s->h.status(lt::torrent_handle::query_accurate_download_counters);
     out->has_metadata = st.has_metadata ? 1 : 0;
-    out->num_pieces = st.num_pieces;
+    // torrent_status::num_pieces is the number *downloaded*, not the total.
+    out->downloaded_pieces = st.num_pieces;
     out->num_peers = st.num_peers;
     out->num_seeds = st.num_seeds;
     out->download_rate = st.download_rate;
@@ -211,7 +212,7 @@ int lt_status(LtSession* s, LtStatus* out) {
     if (ti) {
       out->piece_length = ti->piece_length();
       out->total_size = ti->total_size();
-      if (out->num_pieces == 0) out->num_pieces = ti->num_pieces();
+      out->num_pieces = ti->num_pieces();
     }
 
     if (st.has_metadata && !s->initialized && ti) {
